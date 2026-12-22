@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Reef Guard</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #021a26; color: #d7f3f5;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; touch-action: none; overflow: hidden;
+  }
+  canvas {
+    max-width: 96vw; max-height: 84vh; border-radius: 10px;
+    box-shadow: 0 12px 40px rgba(0,0,0,.6);
+  }
+  .bar { font-size: 13px; opacity: .8; text-align: center; padding: 0 12px; }
+  .bar a { color: #ffb86b; }
+  kbd { border: 1px solid #3c6f7a; border-radius: 4px; padding: 0 5px; }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640" aria-label="Reef Guard game"></canvas>
+<div class="bar">
+  <kbd>&larr;</kbd> <kbd>&rarr;</kbd> or <kbd>A</kbd> <kbd>D</kbd> move &nbsp; <kbd>Space</kbd> fire &nbsp; <kbd>P</kbd> pause &nbsp; <kbd>M</kbd> mute &nbsp; drag to steer on touch screens
+  &nbsp;|&nbsp; <a href="../">Back to arcade</a>
+</div>
+<script>
+"use strict";
+/* Reef Guard: an original formation shooter.
+   You pilot a small submersible guarding a reef. Shoals hold formation
+   overhead, then peel off and dive at you. Each pearl adds a bubble to every volley, for good. */
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+const COLS = 8, ROWS = 4, GAP_X = 46, GAP_Y = 42, TOP = 96;
+const KINDS = [
+  { name: "squid",  points: 100, r: 13 },
+  { name: "puffer", points: 80,  r: 13 },
+  { name: "jelly",  points: 50,  r: 13 },
+  { name: "jelly",  points: 50,  r: 13 }
+];
+
+// ---------- Sound (generated tones, no audio files) ----------
+let audio = null, muted = false;
+function beep(freq, dur, type, vol, when, slideTo) {
+  if (muted) return;
+  try {
+    if (!audio) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audio = new AC();
+    }
+    const t = audio.currentTime + (when || 0);
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(vol || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(audio.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) { /* sound is optional */ }
+}
+const sfx = {
+  fire()  { beep(700, 0.12, "sine", 0.05, 0, 1300); },
+  pop()   { beep(300, 0.14, "triangle", 0.07, 0, 90); },
+  hit()   { beep(200, 0.5, "sawtooth", 0.07, 0, 40); },
+  pearl() { [784, 988, 1319].forEach((f, i) => beep(f, 0.1, "sine", 0.06, i * 0.07)); },
+  wave()  { [330, 415, 494, 659].forEach((f, i) => beep(f, 0.14, "triangle", 0.06, i * 0.1)); },
+  dive()  { beep(520, 0.3, "sine", 0.03, 0, 240); }
+};
+
+// ---------- State ----------
+let state = "title";            // title | playing | waveclear | over | paused
+let score = 0, best = 0, lives = 3, wave = 1, clock = 0, stateTimer = 0;
+let sub = null, shoal = null, shots = [], ink = [], bits = [], pearls = [], popups = [], diveTimer = 0, inkTimer = 0;
+const keys = {};
+let pointer = null;
+try { best = parseInt(localStorage.getItem("reefGuardBest"), 10) || 0; } catch (e) {}
+
+const drift = [];
+for (let i = 0; i < 40; i++) drift.push({ x: Math.random() * W, y: Math.random() * H, r: 1 + Math.random() * 2.5, v: 12 + Math.random() * 30 });
+
+function slot(e) {
+  return {
+    x: W / 2 + (e.col - (COLS - 1) / 2) * GAP_X + Math.sin(clock * 0.9) * 34,
+    y: TOP + e.row * GAP_Y + Math.sin(clock * 2 + e.col * 0.7) * 4
+  };
+}
+function spawnWave() {
+  shoal = [];
+  for (let row = 0; row < ROWS; row++) for (let col = 0; col < COLS; col++) {
+    shoal.push({
+      row, col, kind: KINDS[row], state: "return", t: 0, tx: 0,
+      x: W / 2 + (col - (COLS - 1) / 2) * GAP_X, y: -40 - (row * COLS + col) * 14
+    });
+  }
+  diveTimer = 2.5; inkTimer = 2;
+}
+// guns is the number of bubbles per volley. Each pearl adds one, up to MAX_GUNS,
+// and they are kept when a life is lost. Only a new game resets them.
+const MAX_GUNS = 5;
+function resetSub(guns) { sub = { x: W / 2, y: H - 58, cool: 0, safe: 2, guns: guns || 1, dead: 0 }; }
+function newGame() {
+  score = 0; lives = 3; wave = 1;
+  shots = []; ink = []; bits = []; pearls = []; popups = [];
+  resetSub(); spawnWave(); state = "playing"; sfx.wave();
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, v = 30 + Math.random() * 130;
+    bits.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 30, t: 0, life: 0.4 + Math.random() * 0.5, color });
+  }
+}
+function popup(text, x, y) { popups.push({ text, x, y, t: 0 }); }
+
+// ---------- Update ----------
+function update(dt) {
+  clock += dt;
+  for (const b of drift) { b.y -= b.v * dt; if (b.y < -5) { b.y = H + 5; b.x = Math.random() * W; } }
+  for (const b of bits) { b.t += dt; b.x += b.vx * dt; b.y += b.vy * dt; b.vy -= 60 * dt; }
+  bits = bits.filter(b => b.t < b.life);
+  for (const p of popups) p.t += dt;
+  popups = popups.filter(p => p.t < 0.8);
+  if (state !== "playing" && state !== "waveclear") return;
+
+  // Submersible
+  if (sub.dead > 0) {
+    sub.dead -= dt;
+    if (sub.dead <= 0) {
+      if (lives <= 0) {
+        state = "over";
+        if (score > best) { best = score; try { localStorage.setItem("reefGuardBest", String(best)); } catch (e) {} }
+        return;
+      }
+      resetSub(sub.guns);
+    }
+  } else {
+    const speed = 290;
+    let dir = 0;
+    if (keys.ArrowLeft || keys.a || keys.A) dir -= 1;
+    if (keys.ArrowRight || keys.d || keys.D) dir += 1;
+    if (pointer !== null) {
+      const dx = pointer - sub.x;
+      dir = Math.abs(dx) < 4 ? 0 : Math.sign(dx);
+    }
+    sub.x = Math.max(24, Math.min(W - 24, sub.x + dir * speed * dt));
+    sub.cool -= dt; sub.safe -= dt;
+    const firing = keys[" "] || pointer !== null;
+    const maxShots = sub.guns * 3;
+    if (firing && sub.cool <= 0 && shots.length < maxShots && state === "playing") {
+      for (let i = 0; i < sub.guns; i++) {            // fan the volley out
+        const off = i - (sub.guns - 1) / 2;
+        shots.push({ x: sub.x + off * 9, y: sub.y - 18 + Math.abs(off) * 3, vx: off * 36 });
+      }
+      sub.cool = 0.26; sfx.fire();
+    }
+  }
+
+  for (const s of shots) { s.y -= 470 * dt; s.x += s.vx * dt; }
+  shots = shots.filter(s => s.y > -12);
+  for (const k of ink) k.y += k.vy * dt;
+  ink = ink.filter(k => k.y < H + 12);
+  for (const p of pearls) p.y += 85 * dt;
+  pearls = pearls.filter(p => p.y < H + 12 && !p.got);
+
+  if (state === "waveclear") {
+    stateTimer -= dt;
+    if (stateTimer <= 0) { wave++; spawnWave(); state = "playing"; sfx.wave(); }
+    return;
+  }
+
+  // Shoal behaviour
+  const formed = shoal.filter(e => e.state === "form");
+  diveTimer -= dt;
+  if (diveTimer <= 0 && formed.length && sub.dead <= 0) {
+    const e = formed[Math.floor(Math.random() * formed.length)];
+    e.state = "dive"; e.t = 0; e.tx = sub.x; e.side = Math.random() < 0.5 ? -1 : 1;
+    diveTimer = Math.max(0.55, 2.3 - wave * 0.17) * (0.7 + Math.random() * 0.6);
+    sfx.dive();
+  }
+  inkTimer -= dt;
+  if (inkTimer <= 0 && formed.length && sub.dead <= 0) {
+    const e = formed[Math.floor(Math.random() * formed.length)];
+    ink.push({ x: e.x, y: e.y + 10, vy: 170 + wave * 10 });
+    inkTimer = Math.max(0.5, 1.9 - wave * 0.12) * (0.6 + Math.random() * 0.8);
+  }
+  for (const e of shoal) {
+    const s = slot(e);
+    if (e.state === "form") { e.x = s.x; e.y = s.y; }
+    else if (e.state === "return") {
+      const dx = s.x - e.x, dy = s.y - e.y, d = Math.hypot(dx, dy), step = 260 * dt;
+      if (d <= step + 2) { e.state = "form"; e.x = s.x; e.y = s.y; }
+      else { e.x += dx / d * step; e.y += dy / d * step; }
+    } else { // dive: swing out to one side, then curl in towards the sub
+      e.t += dt;
+      const vy = 150 + wave * 12;
+      e.y += vy * dt;
+      e.x += (e.tx - e.x) * 1.4 * dt + Math.cos(e.t * 4.2) * 150 * e.side * dt;
+      e.x = Math.max(14, Math.min(W - 14, e.x));
+      if (!e.shot && e.y > 240 && e.y < H - 220 && Math.random() < 0.9 * dt * (1 + wave * 0.15)) {
+        ink.push({ x: e.x, y: e.y + 10, vy: 200 + wave * 10 }); e.shot = true;
+      }
+      if (e.y > H + 30) { e.y = -30; e.x = s.x; e.state = "return"; e.shot = false; }
+    }
+  }
+
+  // Bubble shots against the shoal
+  for (const s of shots) {
+    for (const e of shoal) {
+      if (e.dead || s.hit) continue;
+      if (Math.hypot(s.x - e.x, s.y - e.y) < e.kind.r + 4) {
+        e.dead = true; s.hit = true;
+        const pts = e.kind.points * (e.state === "dive" ? 2 : 1);
+        score += pts; popup("+" + pts, e.x, e.y);
+        burst(e.x, e.y, e.kind.name === "squid" ? "#ff7a59" : e.kind.name === "puffer" ? "#ffd65a" : "#e59bf0", 12);
+        sfx.pop();
+        if (Math.random() < (e.state === "dive" ? 0.22 : 0.03)) pearls.push({ x: e.x, y: e.y });
+      }
+    }
+  }
+  shots = shots.filter(s => !s.hit);
+  shoal = shoal.filter(e => !e.dead);
+
+  // Things that can hurt the sub
+  if (sub.dead <= 0) {
+    for (const p of pearls) {
+      if (Math.hypot(p.x - sub.x, p.y - sub.y) < 24) { p.got = true; sfx.pearl();
+        if (sub.guns < MAX_GUNS) { sub.guns++; score += 150; popup("SHOTS x" + sub.guns, sub.x, sub.y - 30); }
+        else { score += 500; popup("+500", sub.x, sub.y - 30); }
+      }
+    }
+    if (sub.safe <= 0) {
+      let struck = false;
+      for (const k of ink) if (Math.abs(k.x - sub.x) < 17 && Math.abs(k.y - sub.y) < 13) { struck = true; k.y = H + 50; }
+      for (const e of shoal) if (Math.hypot(e.x - sub.x, e.y - sub.y) < e.kind.r + 14) { struck = true; e.dead = true; burst(e.x, e.y, "#fff", 8); }
+      shoal = shoal.filter(e => !e.dead);
+      if (struck) { lives--; sub.dead = 1.5; burst(sub.x, sub.y, "#ff9d3c", 26); burst(sub.x, sub.y, "#ffffff", 14); sfx.hit(); }
+    }
+  }
+
+  if (!shoal.length) {
+    score += 250 * wave; popup("REEF CLEAR +" + 250 * wave, W / 2, H / 2);
+    state = "waveclear"; stateTimer = 2; ink = [];
+  }
+}
+
+// ---------- Drawing ----------
+function rr(x, y, w, h, rad) {
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad); ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad); ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+function drawSea() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0b6577"); g.addColorStop(0.55, "#06394a"); g.addColorStop(1, "#021a26");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // light shafts
+  ctx.fillStyle = "rgba(180,240,255,.045)";
+  for (let i = 0; i < 4; i++) {
+    const x = 40 + i * 130 + Math.sin(clock * 0.3 + i) * 20;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 50, 0); ctx.lineTo(x - 40, H); ctx.lineTo(x - 130, H); ctx.fill();
+  }
+  // drifting bubbles
+  ctx.strokeStyle = "rgba(200,245,255,.25)"; ctx.lineWidth = 1;
+  for (const b of drift) { ctx.beginPath(); ctx.arc(b.x + Math.sin(clock + b.y * 0.02) * 4, b.y, b.r, 0, 7); ctx.stroke(); }
+  // sea bed and weed
+  ctx.fillStyle = "#0a2d2f";
+  for (let i = 0; i < 14; i++) {
+    const x = 12 + i * 36, h = 26 + (i * 37 % 30), sway = Math.sin(clock * 1.4 + i) * 7;
+    ctx.beginPath(); ctx.moveTo(x - 4, H - 16);
+    ctx.quadraticCurveTo(x + sway, H - 16 - h / 2, x + sway * 1.6, H - 16 - h);
+    ctx.quadraticCurveTo(x + sway + 5, H - 16 - h / 2, x + 5, H - 16); ctx.fill();
+  }
+  ctx.fillStyle = "#c9b68a"; ctx.fillRect(0, H - 18, W, 18);
+  ctx.fillStyle = "#b39f72";
+  for (let i = 0; i < 24; i++) ctx.fillRect((i * 53) % W, H - 14 + (i % 3) * 4, 8, 2);
+}
+function drawSub() {
+  if (sub.dead > 0) return;
+  if (sub.safe > 0 && Math.floor(clock * 12) % 2) return;
+  ctx.save(); ctx.translate(sub.x, sub.y + Math.sin(clock * 3) * 1.5);
+  // propeller
+  ctx.fillStyle = "#7c8b92";
+  ctx.save(); ctx.translate(0, 15); ctx.scale(Math.abs(Math.cos(clock * 20)) * 0.9 + 0.1, 1); ctx.fillRect(-8, 0, 16, 4); ctx.restore();
+  // fins
+  ctx.fillStyle = "#c2561f";
+  ctx.beginPath(); ctx.moveTo(-16, 4); ctx.lineTo(-24, 14); ctx.lineTo(-12, 12);
+  ctx.moveTo(16, 4); ctx.lineTo(24, 14); ctx.lineTo(12, 12); ctx.fill();
+  // hull
+  ctx.fillStyle = "#ff9d3c"; rr(-17, -10, 34, 24, 11); ctx.fill();
+  ctx.fillStyle = "#f5f1e6"; rr(-17, 3, 34, 11, 6); ctx.fill();
+  // launcher tube
+  ctx.fillStyle = "#3b4a52"; rr(-4, -19, 8, 12, 2); ctx.fill();
+  if (sub.guns > 1) { rr(-13, -15, 6, 9, 2); ctx.fill(); rr(7, -15, 6, 9, 2); ctx.fill(); }
+  // porthole
+  ctx.fillStyle = "#123c4a"; ctx.beginPath(); ctx.arc(0, -1, 6, 0, 7); ctx.fill();
+  ctx.fillStyle = "#8fe3f2"; ctx.beginPath(); ctx.arc(0, -1, 4.2, 0, 7); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,.8)"; ctx.beginPath(); ctx.arc(-1.5, -2.5, 1.3, 0, 7); ctx.fill();
+  ctx.restore();
+}
+function drawCreature(e) {
+  ctx.save(); ctx.translate(e.x, e.y);
+  if (e.state === "dive") ctx.rotate(Math.sin(e.t * 4.2) * 0.35);
+  const wig = Math.sin(clock * 7 + e.col + e.row);
+  if (e.kind.name === "jelly") {
+    ctx.strokeStyle = "#c56fd6"; ctx.lineWidth = 2; ctx.lineCap = "round";
+    for (const tx of [-7, -2.5, 2.5, 7]) {
+      ctx.beginPath(); ctx.moveTo(tx, 1);
+      ctx.quadraticCurveTo(tx + wig * 3, 7, tx - wig * 2, 13); ctx.stroke();
+    }
+    ctx.fillStyle = "#e59bf0"; ctx.beginPath(); ctx.arc(0, 1, 12, Math.PI, 0); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,.45)"; ctx.beginPath(); ctx.ellipse(-4, -6, 3.5, 2, -0.5, 0, 7); ctx.fill();
+    ctx.fillStyle = "#4a1f57"; ctx.beginPath(); ctx.arc(-4, -2, 1.6, 0, 7); ctx.arc(4, -2, 1.6, 0, 7); ctx.fill();
+  } else if (e.kind.name === "puffer") {
+    ctx.strokeStyle = "#c79a1c"; ctx.lineWidth = 2;
+    for (let i = 0; i < 10; i++) {
+      const a = i / 10 * 6.283 + clock * 0.6;
+      ctx.beginPath(); ctx.moveTo(Math.cos(a) * 9, Math.sin(a) * 9); ctx.lineTo(Math.cos(a) * 14, Math.sin(a) * 14); ctx.stroke();
+    }
+    ctx.fillStyle = "#ffd65a"; ctx.beginPath(); ctx.arc(0, 0, 10.5, 0, 7); ctx.fill();
+    ctx.fillStyle = "#fff5c9"; ctx.beginPath(); ctx.arc(0, 4, 6.5, 0, Math.PI); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(-4, -3, 3, 0, 7); ctx.arc(4, -3, 3, 0, 7); ctx.fill();
+    ctx.fillStyle = "#222"; ctx.beginPath(); ctx.arc(-4, -2.4, 1.4, 0, 7); ctx.arc(4, -2.4, 1.4, 0, 7); ctx.fill();
+  } else { // squid
+    ctx.strokeStyle = "#d9502f"; ctx.lineWidth = 2.2; ctx.lineCap = "round";
+    for (const tx of [-6, -2, 2, 6]) {
+      ctx.beginPath(); ctx.moveTo(tx, 4);
+      ctx.quadraticCurveTo(tx - wig * 3, 9, tx + wig * 2.5, 14); ctx.stroke();
+    }
+    ctx.fillStyle = "#ff7a59";
+    ctx.beginPath(); ctx.moveTo(0, -15); ctx.quadraticCurveTo(12, -6, 8, 5); ctx.lineTo(-8, 5); ctx.quadraticCurveTo(-12, -6, 0, -15); ctx.fill();
+    ctx.fillStyle = "#d9502f"; ctx.beginPath(); ctx.moveTo(-7, -8); ctx.lineTo(-13, -3); ctx.lineTo(-8, -2); ctx.moveTo(7, -8); ctx.lineTo(13, -3); ctx.lineTo(8, -2); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(-3.5, 0, 2.6, 0, 7); ctx.arc(3.5, 0, 2.6, 0, 7); ctx.fill();
+    ctx.fillStyle = "#222"; ctx.beginPath(); ctx.arc(-3.5, 0.6, 1.2, 0, 7); ctx.arc(3.5, 0.6, 1.2, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+}
+function text(s, x, y, size, color, align) {
+  ctx.font = "bold " + size + "px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textAlign = align || "center"; ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function panel(lines) {
+  const w = 380, h = 60 + lines.length * 26, x = (W - w) / 2, y = (H - h) / 2;
+  ctx.fillStyle = "rgba(2,26,38,.9)"; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = "#ff9d3c"; ctx.lineWidth = 2; ctx.stroke();
+  lines.forEach((l, i) => text(l[0], W / 2, y + 46 + i * 26, l[1] || 14, l[2] || "#d7f3f5"));
+}
+function draw() {
+  drawSea();
+  if (shoal) {
+    for (const e of shoal) drawCreature(e);
+    // ink blobs
+    for (const k of ink) {
+      ctx.fillStyle = "#1b1030"; ctx.beginPath(); ctx.ellipse(k.x, k.y, 4, 7, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = "#7d4fc4"; ctx.beginPath(); ctx.arc(k.x, k.y + 2, 2, 0, 7); ctx.fill();
+    }
+    // bubble shots
+    ctx.lineWidth = 2;
+    for (const s of shots) {
+      ctx.strokeStyle = "#eaffff"; ctx.fillStyle = "rgba(190,245,255,.35)";
+      ctx.beginPath(); ctx.arc(s.x, s.y, 4.5, 0, 7); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.arc(s.x, s.y + 9, 2, 0, 7); ctx.stroke();
+    }
+    for (const p of pearls) {
+      ctx.fillStyle = "#fdf6ff"; ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, 7); ctx.fill();
+      ctx.fillStyle = "#f3c8ff"; ctx.beginPath(); ctx.arc(p.x + 2, p.y + 2, 4, 0, 7); ctx.fill();
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(p.x - 2.5, p.y - 2.5, 1.8, 0, 7); ctx.fill();
+    }
+    drawSub();
+  }
+  for (const b of bits) {
+    ctx.globalAlpha = 1 - b.t / b.life; ctx.strokeStyle = b.color; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(b.x, b.y, 2.5, 0, 7); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  for (const p of popups) { ctx.globalAlpha = 1 - p.t / 0.8; text(p.text, p.x, p.y - p.t * 30, 14, "#fff7c2"); }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  ctx.fillStyle = "rgba(2,26,38,.55)"; ctx.fillRect(0, 0, W, 36);
+  text("SCORE " + score, 12, 24, 15, "#d7f3f5", "left");
+  text("WAVE " + wave, W / 2, 24, 15, "#ffb86b");
+  text("BEST " + Math.max(best, score), W - 92, 24, 15, "#d7f3f5", "right");
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < lives ? "#ff9d3c" : "rgba(255,255,255,.15)"; rr(W - 82 + i * 25, 11, 19, 13, 6); ctx.fill();
+  }
+  if (sub) {                                         // one pearl per bubble in the volley
+    for (let i = 0; i < MAX_GUNS; i++) {
+      ctx.fillStyle = i < sub.guns ? "#fdf6ff" : "rgba(255,255,255,.18)";
+      ctx.beginPath(); ctx.arc(14 + i * 13, 48, 4, 0, 7); ctx.fill();
+    }
+  }
+
+  if (state === "title") panel([
+    ["REEF GUARD", 26, "#ffb86b"],
+    ["The shoal is restless tonight.", 13],
+    ["Pop them before they reach the reef.", 13],
+    ["Divers score double. Each pearl adds a shot.", 13],
+    ["", 8],
+    ["Press ENTER or tap to start", 15, "#fff7c2"]
+  ]);
+  if (state === "paused") panel([["PAUSED", 24, "#ffb86b"], ["Press P to carry on", 14]]);
+  if (state === "over") panel([
+    ["REEF LOST", 26, "#ff7a59"],
+    ["Score " + score + "   Best " + best, 15],
+    ["", 8],
+    ["Press ENTER or tap to play again", 14, "#fff7c2"]
+  ]);
+}
+
+// ---------- Input ----------
+function startPressed() { if (state === "title" || state === "over") newGame(); }
+window.addEventListener("keydown", e => {
+  keys[e.key] = true;
+  if (e.key === "Enter") startPressed();
+  else if (e.key === " " && state !== "playing") startPressed();
+  else if (e.key === "p" || e.key === "P") {
+    if (state === "playing") state = "paused"; else if (state === "paused") state = "playing";
+  } else if (e.key === "m" || e.key === "M") muted = !muted;
+  if (e.key === " " || e.key.indexOf("Arrow") === 0) e.preventDefault();
+});
+window.addEventListener("keyup", e => { keys[e.key] = false; });
+function pointerX(e) {
+  const r = canvas.getBoundingClientRect();
+  return (e.clientX - r.left) / r.width * W;
+}
+canvas.addEventListener("pointerdown", e => {
+  if (state === "title" || state === "over") { startPressed(); return; }
+  pointer = pointerX(e);
+});
+window.addEventListener("pointermove", e => { if (pointer !== null) pointer = pointerX(e); });
+window.addEventListener("pointerup", () => { pointer = null; });
+window.addEventListener("blur", () => {
+  for (const k in keys) keys[k] = false;
+  pointer = null;
+  if (state === "playing") state = "paused";
+});
+
+// ---------- Main loop ----------
+let last = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000 || 0); last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

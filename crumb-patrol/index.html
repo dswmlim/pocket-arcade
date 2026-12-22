@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Crumb Patrol</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #2a2622; color: #f1e9d8;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; touch-action: none; overflow: hidden;
+  }
+  canvas {
+    max-width: 96vw; max-height: 84vh; border-radius: 10px;
+    box-shadow: 0 12px 40px rgba(0,0,0,.5); background: #efe6d2;
+  }
+  .bar { font-size: 13px; opacity: .8; text-align: center; padding: 0 12px; }
+  .bar a { color: #7fd3c9; }
+  kbd { border: 1px solid #6b6258; border-radius: 4px; padding: 0 5px; }
+</style>
+</head>
+<body>
+<canvas id="game" width="456" height="568" aria-label="Crumb Patrol game"></canvas>
+<div class="bar">
+  <kbd>Arrows</kbd> or <kbd>WASD</kbd> move &nbsp; <kbd>P</kbd> pause &nbsp; <kbd>M</kbd> mute &nbsp; swipe on touch screens
+  &nbsp;|&nbsp; <a href="../">Back to arcade</a>
+</div>
+<script>
+"use strict";
+/* Crumb Patrol: an original maze-chase game.
+   You are a cleaning robot on the night shift. Vacuum every crumb while
+   the office cats try to sit on you. Catnip sends them to sleep, and a sleeping cat can be scooped up
+   and sent back to its bed in the middle of the floor. */
+
+// ---------- Maze ----------
+// Left half only (10 columns). The right half is its mirror image.
+// # desk (wall)   . crumb   o catnip   space = empty floor
+const HALF = [
+  "##########",
+  "#.........",
+  "#.##.###.#",
+  "#o##.###.#",
+  "#.........",
+  "#.##.#.###",
+  "#....#....",
+  "####.###.#",
+  "#....#....",
+  "#.##.#.##.",
+  "#.#.......",
+  "#.#.##.##.",
+  "#....#....",
+  "####.#.###",
+  "#.........",
+  "#.##.###.#",
+  "#o.#......",
+  "##.#.#.###",
+  "#....#....",
+  "#.######.#",
+  "#.........",
+  "##########"
+];
+const MAP = HALF.map(r => r + r.slice(0, 9).split("").reverse().join(""));
+const COLS = MAP[0].length, ROWS = MAP.length, T = 24, HUD = 40;
+const START = { c: 9, r: 20 };
+const CAT_HOMES = [ { c: 1, r: 1 }, { c: 17, r: 1 }, { c: 9, r: 10 }, { c: 9, r: 4 } ];
+const CAT_LOOKS = [
+  { fur: "#e2812f", dark: "#b85f17", name: "Marmalade" },
+  { fur: "#7d8793", dark: "#57606b", name: "Smoke" },
+  { fur: "#34313a", dark: "#1c1a20", name: "Midnight" },
+  { fur: "#f4f1ea", dark: "#c9c2b2", name: "Biscuit" }
+];
+const DIRS = [ { x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 } ];
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+// ---------- Sound (generated tones, no audio files) ----------
+let audio = null, muted = false;
+function beep(freq, dur, type, vol, when) {
+  if (muted) return;
+  try {
+    if (!audio) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audio = new AC();
+    }
+    const t = audio.currentTime + (when || 0);
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || "square"; o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(vol || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(audio.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) { /* sound is optional */ }
+}
+const sfx = {
+  crumb(n) { beep(n % 2 ? 520 : 440, 0.05, "triangle", 0.05); },
+  catnip() { [392, 494, 587, 784].forEach((f, i) => beep(f, 0.12, "sine", 0.07, i * 0.07)); },
+  scoop()  { beep(880, 0.08, "square", 0.05); beep(1320, 0.14, "square", 0.05, 0.07); },
+  coffee() { [660, 880, 1100].forEach((f, i) => beep(f, 0.09, "square", 0.04, i * 0.06)); },
+  caught() { [330, 277, 220, 165].forEach((f, i) => beep(f, 0.18, "sawtooth", 0.05, i * 0.12)); },
+  clear()  { [523, 659, 784, 659, 1047].forEach((f, i) => beep(f, 0.13, "triangle", 0.07, i * 0.11)); },
+  start()  { [262, 330, 392].forEach((f, i) => beep(f, 0.1, "triangle", 0.06, i * 0.09)); }
+};
+
+// ---------- State ----------
+let state = "title";          // title | playing | caught | clear | over | paused
+let score = 0, best = 0, lives = 3, level = 1;
+let crumbs, catnip, crumbsLeft, crumbCount = 0;
+let robot, cats, dist, coffee, coffeeTimer, sleepTimer, stateTimer = 0, clock = 0;
+let popups = [], chain = 0;
+const BED = { c: 9, r: 10 };   // cat bed in the middle of the floor
+try { best = parseInt(localStorage.getItem("crumbPatrolBest"), 10) || 0; } catch (e) {}
+
+function isWall(c, r) {
+  return r < 0 || r >= ROWS || c < 0 || c >= COLS || MAP[r][c] === "#";
+}
+function loadCrumbs() {
+  crumbs = []; catnip = []; crumbsLeft = 0;
+  for (let r = 0; r < ROWS; r++) {
+    crumbs.push([]); catnip.push([]);
+    for (let c = 0; c < COLS; c++) {
+      const ch = MAP[r][c];
+      const isStart = c === START.c && r === START.r;
+      crumbs[r].push(ch === "." && !isStart);
+      catnip[r].push(ch === "o");
+      if (crumbs[r][c] || catnip[r][c]) crumbsLeft++;
+    }
+  }
+}
+function placeActors() {
+  robot = { c: START.c, r: START.r, dir: null, want: null, face: { x: 0, y: -1 }, prog: 0, speed: 6.2, ox: 0, oy: 0 };
+  const n = Math.min(4, 3 + (level >= 3 ? 1 : 0));
+  cats = [];
+  for (let i = 0; i < n; i++) {
+    cats.push({
+      c: CAT_HOMES[i].c, r: CAT_HOMES[i].r, dir: null, prog: 0, look: CAT_LOOKS[i],
+      speed: Math.min(6.0, 3.9 + level * 0.3 - i * 0.25),
+      focus: Math.min(0.95, [0.8, 0.55, 0.35, 0.65][i] + level * 0.03),
+      wait: 0.8 + i * 1.2, awake: false
+    });
+  }
+  sleepTimer = 0; coffee = null; coffeeTimer = 14;
+  computeDist();
+}
+function newGame() {
+  score = 0; lives = 3; level = 1;
+  loadCrumbs(); placeActors();
+  state = "playing"; sfx.start();
+}
+function nextLevel() {
+  level++; loadCrumbs(); placeActors(); state = "playing"; sfx.start();
+}
+
+// Breadth-first distances from the robot, used by the cats to pick a route.
+function computeDist() {
+  dist = [];
+  for (let r = 0; r < ROWS; r++) dist.push(new Array(COLS).fill(999));
+  const q = [[robot.c, robot.r]]; dist[robot.r][robot.c] = 0;
+  for (let i = 0; i < q.length; i++) {
+    const c = q[i][0], r = q[i][1];
+    for (const d of DIRS) {
+      const nc = c + d.x, nr = r + d.y;
+      if (!isWall(nc, nr) && dist[nr][nc] === 999) { dist[nr][nc] = dist[r][c] + 1; q.push([nc, nr]); }
+    }
+  }
+}
+
+// ---------- Movement ----------
+function px(e) { return (e.c + (e.dir ? e.dir.x * e.prog : 0) + 0.5) * T; }
+function py(e) { return (e.r + (e.dir ? e.dir.y * e.prog : 0) + 0.5) * T + HUD; }
+
+function advance(e, dt, choose, onArrive) {
+  let left = e.speed * dt, guard = 8;
+  while (left > 0 && guard-- > 0) {
+    if (!e.dir) { e.dir = choose(e); e.prog = 0; if (!e.dir) return; }
+    const need = 1 - e.prog;
+    if (left < need) { e.prog += left; return; }
+    left -= need;
+    e.c += e.dir.x; e.r += e.dir.y; e.prog = 0;
+    if (onArrive) onArrive(e);
+    e.dir = choose(e);
+  }
+}
+function chooseRobot(e) {
+  if (e.want && !isWall(e.c + e.want.x, e.r + e.want.y)) { e.face = e.want; return e.want; }
+  if (e.dir && !isWall(e.c + e.dir.x, e.r + e.dir.y)) return e.dir;
+  return null;
+}
+function chooseCat(e) {
+  let opts = DIRS.filter(d => !isWall(e.c + d.x, e.r + d.y));
+  if (e.dir && opts.length > 1) opts = opts.filter(d => !(d.x === -e.dir.x && d.y === -e.dir.y));
+  if (!opts.length) return null;
+  if (Math.random() < e.focus) {
+    let bestD = opts[0], bestV = 9999;
+    for (const d of opts) {
+      const v = dist[e.r + d.y][e.c + d.x];
+      if (v < bestV) { bestV = v; bestD = d; }
+    }
+    return bestD;
+  }
+  return opts[Math.floor(Math.random() * opts.length)];
+}
+function robotArrive(e) {
+  if (crumbs[e.r][e.c]) {
+    crumbs[e.r][e.c] = false; crumbsLeft--; score += 10; sfx.crumb(crumbCount++);
+  }
+  if (catnip[e.r][e.c]) {
+    catnip[e.r][e.c] = false; crumbsLeft--; score += 50;
+    sleepTimer = Math.max(3, 6.5 - level * 0.4); sfx.catnip();
+    chain = 0; for (const cat of cats) cat.awake = false;
+    popup("+50", px(e), py(e));
+  }
+  if (coffee && coffee.c === e.c && coffee.r === e.r) {
+    score += 300; popup("+300", px(e), py(e)); coffee = null; coffeeTimer = 18; sfx.coffee();
+  }
+  computeDist();
+}
+function popup(text, x, y) { popups.push({ text, x, y, t: 0 }); }
+
+// Turn assist. A turn pressed a little late (just past the junction) still
+// takes that junction, and a turn pressed early cuts the corner instead of
+// waiting for the exact centre of the tile. The sprite glides across the
+// small jump so the move looks smooth.
+const LATE_TURN = 0.45, EARLY_TURN = 0.6;
+function glide(move) {
+  const x0 = px(robot), y0 = py(robot);
+  move();
+  robot.ox += x0 - px(robot); robot.oy += y0 - py(robot);
+}
+function cornerAssist() {
+  const r = robot, d = r.want;
+  if (!r.dir || !d || d.x * r.dir.x + d.y * r.dir.y !== 0) return;     // sideways turns only
+  if (r.prog <= LATE_TURN && !isWall(r.c + d.x, r.r + d.y)) {
+    glide(() => { r.dir = d; r.face = d; });
+  } else if (r.prog >= EARLY_TURN && !isWall(r.c + r.dir.x + d.x, r.r + r.dir.y + d.y)) {
+    glide(() => { r.c += r.dir.x; r.r += r.dir.y; r.prog = 0; r.dir = d; r.face = d; robotArrive(r); });
+  }
+}
+function setWant(d) {
+  if (state !== "playing") return;
+  robot.want = d;
+  cornerAssist();
+  // Allow an instant U-turn in the middle of a corridor.
+  if (robot.dir && d.x === -robot.dir.x && d.y === -robot.dir.y) {
+    robot.c += robot.dir.x; robot.r += robot.dir.y;
+    robot.prog = 1 - robot.prog; robot.dir = d; robot.face = d;
+  }
+}
+
+// ---------- Update ----------
+function update(dt) {
+  clock += dt;
+  for (const p of popups) p.t += dt;
+  popups = popups.filter(p => p.t < 0.9);
+
+  if (state === "caught" || state === "clear") {
+    stateTimer -= dt;
+    if (stateTimer <= 0) {
+      if (state === "clear") nextLevel();
+      else if (lives <= 0) {
+        state = "over";
+        if (score > best) { best = score; try { localStorage.setItem("crumbPatrolBest", String(best)); } catch (e) {} }
+      } else { placeActors(); state = "playing"; }
+    }
+    return;
+  }
+  if (state !== "playing") return;
+
+  cornerAssist();
+  advance(robot, dt, chooseRobot, robotArrive);
+  const ease = Math.exp(-20 * dt); robot.ox *= ease; robot.oy *= ease;
+
+  if (sleepTimer > 0) sleepTimer -= dt;
+  for (const cat of cats) {
+    if (sleepTimer > 0 && !cat.awake) continue;       // fast asleep
+    if (cat.wait > 0) { cat.wait -= dt; continue; }
+    advance(cat, dt, chooseCat, null);
+  }
+
+  // Coffee bonus appears now and then on an empty floor tile.
+  if (coffee) { coffee.t -= dt; if (coffee.t <= 0) { coffee = null; coffeeTimer = 16; } }
+  else {
+    coffeeTimer -= dt;
+    if (coffeeTimer <= 0) {
+      const free = [];
+      for (let r = 1; r < ROWS - 1; r++) for (let c = 1; c < COLS - 1; c++) {
+        if (!isWall(c, r) && !crumbs[r][c] && !catnip[r][c] && dist[r][c] > 4) free.push([c, r]);
+      }
+      if (free.length) {
+        const f = free[Math.floor(Math.random() * free.length)];
+        coffee = { c: f[0], r: f[1], t: 9 };
+      } else coffeeTimer = 5;
+    }
+  }
+
+  if (crumbsLeft <= 0) {
+    score += 500; popup("FLOOR CLEAN +500", canvas.width / 2, canvas.height / 2);
+    state = "clear"; stateTimer = 2.2; sfx.clear(); return;
+  }
+  for (const cat of cats) {
+    if (Math.hypot(px(cat) - px(robot), py(cat) - py(robot)) >= T * 0.62) continue;
+    if (sleepTimer > 0 && !cat.awake) {
+      // Scoop up a sleeping cat: it wakes in the bed in the middle of the floor.
+      const pts = 200 * Math.pow(2, chain++);
+      score += pts; popup("+" + pts, px(cat), py(cat)); sfx.scoop();
+      cat.c = BED.c; cat.r = BED.r; cat.dir = null; cat.prog = 0; cat.awake = true; cat.wait = 2.5;
+    } else if (cat.wait <= 0) {
+      lives--; state = "caught"; stateTimer = 1.6; sfx.caught(); return;
+    }
+  }
+}
+
+// ---------- Drawing ----------
+function rr(x, y, w, h, rad) {
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad); ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad); ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+function drawMaze() {
+  ctx.fillStyle = "#efe6d2"; ctx.fillRect(0, HUD, canvas.width, ROWS * T);
+  // carpet tiles
+  ctx.strokeStyle = "rgba(120,100,70,.10)"; ctx.lineWidth = 1;
+  for (let c = 0; c <= COLS; c += 2) { ctx.beginPath(); ctx.moveTo(c * T + .5, HUD); ctx.lineTo(c * T + .5, HUD + ROWS * T); ctx.stroke(); }
+  for (let r = 0; r <= ROWS; r += 2) { ctx.beginPath(); ctx.moveTo(0, HUD + r * T + .5); ctx.lineTo(canvas.width, HUD + r * T + .5); ctx.stroke(); }
+  // desks: shadow, body, top
+  for (let pass = 0; pass < 3; pass++) {
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      if (MAP[r][c] !== "#") continue;
+      const x = c * T, y = r * T + HUD;
+      if (pass === 0) { ctx.fillStyle = "rgba(70,50,30,.22)"; ctx.fillRect(x + 3, y + 4, T, T); }
+      else if (pass === 1) { ctx.fillStyle = "#7a5236"; ctx.fillRect(x, y, T, T); }
+      else {
+        const l = isWall(c - 1, r) ? 0 : 3, rt = isWall(c + 1, r) ? 0 : 3;
+        const u = isWall(c, r - 1) ? 0 : 3, d = isWall(c, r + 1) ? 0 : 5;
+        ctx.fillStyle = "#b98a5e"; ctx.fillRect(x + l, y + u, T - l - rt, T - u - d);
+      }
+    }
+  }
+}
+function drawItems() {
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const x = (c + .5) * T, y = (r + .5) * T + HUD;
+    if (crumbs[r][c]) {
+      ctx.fillStyle = "#8a5a2b";
+      ctx.beginPath(); ctx.arc(x - 2, y, 2.3, 0, 7); ctx.arc(x + 2.5, y + 1.5, 1.6, 0, 7); ctx.fill();
+    }
+    if (catnip[r][c]) {
+      const s = 1 + Math.sin(clock * 5) * 0.08;
+      ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+      ctx.fillStyle = "#3f9d4b";
+      for (const a of [-0.7, 0, 0.7]) {
+        ctx.save(); ctx.rotate(a);
+        ctx.beginPath(); ctx.ellipse(0, -5, 3.2, 6.5, 0, 0, 7); ctx.fill();
+        ctx.restore();
+      }
+      ctx.fillStyle = "#2c6f35"; ctx.fillRect(-1, 1, 2, 7);
+      ctx.restore();
+    }
+  }
+  if (coffee && (coffee.t > 2.5 || Math.floor(clock * 8) % 2)) {
+    const x = (coffee.c + .5) * T, y = (coffee.r + .5) * T + HUD;
+    ctx.fillStyle = "#fff"; rr(x - 6, y - 5, 12, 12, 3); ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x + 7, y + 1, 3.5, -1.3, 1.3); ctx.stroke();
+    ctx.fillStyle = "#6b3d1c"; ctx.fillRect(x - 4.5, y - 3.5, 9, 3);
+    ctx.strokeStyle = "rgba(90,70,50,.6)"; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(x - 2, y - 8); ctx.quadraticCurveTo(x - 5, y - 11, x - 2, y - 14);
+    ctx.moveTo(x + 3, y - 8); ctx.quadraticCurveTo(x, y - 11, x + 3, y - 14); ctx.stroke();
+  }
+}
+function drawRobot() {
+  const x = px(robot) + robot.ox, y = py(robot) + robot.oy;
+  if (state === "caught" && Math.floor(stateTimer * 10) % 2) return;
+  ctx.save(); ctx.translate(x, y);
+  // spinning brushes
+  ctx.strokeStyle = "#444"; ctx.lineWidth = 1.5;
+  for (const sx of [-8, 8]) {
+    ctx.save(); ctx.translate(sx, 8); ctx.rotate(clock * 14 * (sx < 0 ? 1 : -1));
+    ctx.beginPath(); ctx.moveTo(-4, 0); ctx.lineTo(4, 0); ctx.moveTo(0, -4); ctx.lineTo(0, 4); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.fillStyle = "#12707a"; rr(-9.5, -8, 19, 18, 6); ctx.fill();
+  ctx.fillStyle = "#1fa3ae"; rr(-9.5, -9.5, 19, 17, 6); ctx.fill();
+  // eyes look where it is heading
+  const f = robot.face;
+  ctx.fillStyle = "#eafcff";
+  ctx.beginPath(); ctx.arc(-4 + f.x * 2.5, -2 + f.y * 2.5, 2.6, 0, 7); ctx.arc(4 + f.x * 2.5, -2 + f.y * 2.5, 2.6, 0, 7); ctx.fill();
+  // antenna
+  ctx.strokeStyle = "#0d4f57"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(0, -9.5); ctx.lineTo(0, -14); ctx.stroke();
+  ctx.fillStyle = Math.floor(clock * 3) % 2 ? "#ff5a4f" : "#8a2b25";
+  ctx.beginPath(); ctx.arc(0, -15, 2, 0, 7); ctx.fill();
+  ctx.restore();
+}
+function drawCat(cat) {
+  const x = px(cat), y = py(cat), asleep = sleepTimer > 0 && !cat.awake;
+  if (cat.awake && cat.wait > 0) ctx.globalAlpha = 0.45 + 0.3 * Math.sin(clock * 12);   // just back in bed
+  const waking = asleep && sleepTimer < 1.5 && Math.floor(clock * 8) % 2;
+  ctx.save(); ctx.translate(x, y + (asleep ? 2 : Math.sin(clock * 10 + cat.c) * 1));
+  const L = cat.look;
+  // tail
+  ctx.strokeStyle = L.dark; ctx.lineWidth = 3.5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(7, 6);
+  ctx.quadraticCurveTo(14, 4, 12 + (asleep ? 0 : Math.sin(clock * 6 + cat.r) * 2), -4); ctx.stroke();
+  // ears
+  ctx.fillStyle = L.dark;
+  ctx.beginPath(); ctx.moveTo(-9, -4); ctx.lineTo(-7, -13); ctx.lineTo(-1, -8);
+  ctx.moveTo(9, -4); ctx.lineTo(7, -13); ctx.lineTo(1, -8); ctx.fill();
+  // head and body
+  ctx.fillStyle = L.fur;
+  ctx.beginPath(); ctx.ellipse(0, 1, 10, asleep ? 8 : 9.5, 0, 0, 7); ctx.fill();
+  ctx.strokeStyle = "rgba(0,0,0,.25)"; ctx.lineWidth = 1; ctx.stroke();
+  // face
+  if (asleep && !waking) {
+    ctx.strokeStyle = L.fur === "#34313a" ? "#ddd" : "#222"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(-4, 0, 2.2, 0.2, 2.9); ctx.stroke();
+    ctx.beginPath(); ctx.arc(4, 0, 2.2, 0.2, 2.9); ctx.stroke();
+    ctx.fillStyle = "#5a6a8a"; ctx.font = "bold 9px ui-monospace, monospace";
+    ctx.fillText("z", 8, -10 - (clock * 6 % 6)); ctx.fillText("z", 12, -15 - (clock * 6 % 6));
+  } else {
+    ctx.fillStyle = "#d9f27a";
+    ctx.beginPath(); ctx.ellipse(-4, -1, 2.6, 3, 0, 0, 7); ctx.ellipse(4, -1, 2.6, 3, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = "#111"; ctx.fillRect(-4.6, -3.5, 1.2, 5); ctx.fillRect(3.4, -3.5, 1.2, 5);
+  }
+  ctx.fillStyle = "#e79aa0"; ctx.beginPath(); ctx.moveTo(-1.5, 3); ctx.lineTo(1.5, 3); ctx.lineTo(0, 5); ctx.fill();
+  ctx.restore(); ctx.globalAlpha = 1;
+}
+function text(s, x, y, size, color, align) {
+  ctx.font = "bold " + size + "px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textAlign = align || "center"; ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function panel(lines) {
+  const w = 360, h = 60 + lines.length * 26, x = (canvas.width - w) / 2, y = HUD + (ROWS * T - h) / 2;
+  ctx.fillStyle = "rgba(42,38,34,.93)"; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = "#1fa3ae"; ctx.lineWidth = 2; ctx.stroke();
+  lines.forEach((l, i) => text(l[0], canvas.width / 2, y + 46 + i * 26, l[1] || 14, l[2] || "#f1e9d8"));
+}
+function draw() {
+  ctx.fillStyle = "#2a2622"; ctx.fillRect(0, 0, canvas.width, HUD);
+  text("SCORE " + score, 12, 26, 15, "#f1e9d8", "left");
+  text("FLOOR " + level, canvas.width / 2, 26, 15, "#7fd3c9");
+  text("BEST " + Math.max(best, score), canvas.width - 100, 26, 15, "#f1e9d8", "right");
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < lives ? "#1fa3ae" : "#4a443d"; rr(canvas.width - 88 + i * 26, 11, 18, 18, 5); ctx.fill();
+  }
+  drawMaze(); drawItems();
+  for (const cat of cats) drawCat(cat);
+  drawRobot();
+  for (const p of popups) {
+    ctx.globalAlpha = 1 - p.t / 0.9; text(p.text, p.x, p.y - p.t * 30, 14, "#12707a"); ctx.globalAlpha = 1;
+  }
+  if (sleepTimer > 0 && state === "playing") {
+    ctx.fillStyle = "#3f9d4b"; ctx.fillRect(0, HUD - 4, canvas.width * Math.min(1, sleepTimer / 6.5), 4);
+  }
+  if (state === "title") panel([
+    ["CRUMB PATROL", 26, "#7fd3c9"],
+    ["Night shift. One robot. Too many cats.", 13],
+    ["Vacuum every crumb on the floor.", 13],
+    ["Catnip sends the cats to sleep.", 13],
+    ["Scoop up a sleeping cat for points.", 13],
+    ["Coffee cups are worth 300.", 13],
+    ["", 8],
+    ["Press ENTER or tap to start", 15, "#ffd27a"]
+  ]);
+  if (state === "paused") panel([["PAUSED", 24, "#7fd3c9"], ["Press P to carry on", 14]]);
+  if (state === "over") panel([
+    ["SHIFT OVER", 26, "#ff8a7a"],
+    ["Score " + score + "   Best " + best, 15],
+    ["", 8],
+    ["Press ENTER or tap to play again", 14, "#ffd27a"]
+  ]);
+}
+
+// ---------- Input ----------
+const KEYS = {
+  ArrowRight: DIRS[0], d: DIRS[0], D: DIRS[0], ArrowLeft: DIRS[1], a: DIRS[1], A: DIRS[1],
+  ArrowDown: DIRS[2], s: DIRS[2], S: DIRS[2], ArrowUp: DIRS[3], w: DIRS[3], W: DIRS[3]
+};
+function startPressed() {
+  if (state === "title" || state === "over") newGame();
+}
+window.addEventListener("keydown", e => {
+  if (KEYS[e.key]) { setWant(KEYS[e.key]); e.preventDefault(); return; }
+  if (e.key === "Enter" || e.key === " ") { startPressed(); e.preventDefault(); }
+  else if (e.key === "p" || e.key === "P") {
+    if (state === "playing") state = "paused"; else if (state === "paused") state = "playing";
+  } else if (e.key === "m" || e.key === "M") muted = !muted;
+});
+let touch = null;
+canvas.addEventListener("pointerdown", e => { touch = { x: e.clientX, y: e.clientY }; startPressed(); });
+window.addEventListener("pointermove", e => {
+  if (!touch) return;
+  const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < 14) return;
+  setWant(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? DIRS[0] : DIRS[1]) : (dy > 0 ? DIRS[2] : DIRS[3]));
+  touch = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener("pointerup", () => { touch = null; });
+window.addEventListener("blur", () => { if (state === "playing") state = "paused"; });
+
+// ---------- Main loop ----------
+loadCrumbs(); placeActors();
+let last = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000 || 0); last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

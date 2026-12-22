@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Belfry</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #14122b; color: #e9e4ff;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; touch-action: none; overflow: hidden;
+  }
+  canvas { max-width: 96vw; max-height: 80vh; border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.6); }
+  .bar { font-size: 13px; opacity: .8; text-align: center; padding: 0 12px; }
+  .bar a { color: #f2c14e; }
+  kbd { border: 1px solid #5a548a; border-radius: 4px; padding: 0 5px; }
+  .pad { display: none; gap: 8px; user-select: none; -webkit-user-select: none; }
+  .pad button {
+    font: bold 18px ui-monospace, monospace; color: #e9e4ff; background: #2b2752;
+    border: 1px solid #5a548a; border-radius: 10px; width: 58px; height: 48px;
+  }
+  .pad button.wide { width: 96px; }
+  @media (pointer: coarse) { .pad { display: flex; } .keys { display: none; } }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640" aria-label="Belfry game"></canvas>
+<div class="pad">
+  <button data-k="left">&lt;</button><button data-k="right">&gt;</button>
+  <button data-k="up">UP</button><button data-k="down">DN</button>
+  <button data-k="jump" class="wide">JUMP</button>
+</div>
+<div class="bar">
+  <span class="keys"><kbd>&larr;</kbd> <kbd>&rarr;</kbd> walk &nbsp; <kbd>&uarr;</kbd> <kbd>&darr;</kbd> climb &nbsp; <kbd>Space</kbd> jump &nbsp; <kbd>P</kbd> pause &nbsp; <kbd>M</kbd> mute &nbsp;|&nbsp;</span>
+  <a href="../">Back to arcade</a>
+</div>
+<script>
+"use strict";
+/* Belfry: an original ladder-and-platform climbing game.
+   The clockwork at the top of the tower has shaken loose and is shedding
+   cogs. Climb the beams, jump the cogs and ring the bell before the
+   bonus runs out. */
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+
+// Floor heights, ground first. The last entry is the small bell platform.
+const FY = [600, 512, 424, 336, 248, 160, 84];
+const BELL = [[196, 284]];
+// Each stage: beam segments per floor, ladders as [x, lower floor],
+// the wrench as [x, floor] and lost property as [x, floor, points, kind].
+const STAGES = [
+  { name: "The long way round",
+    segs: [[[0, 480]], [[0, 424]], [[56, 480]], [[0, 424]], [[56, 480]], [[0, 424]], BELL],
+    ladders: [[380, 0], [100, 1], [260, 1], [360, 2], [110, 3], [250, 3], [370, 4], [180, 4], [240, 5]],
+    wrench: [200, 2], items: [[30, 1, 300, "watch"], [30, 3, 500, "key"], [460, 4, 800, "candle"]] },
+  { name: "Mind the gap",
+    segs: [[[0, 480]], [[0, 210], [270, 480]], [[40, 440]], [[0, 150], [210, 480]], [[40, 440]], [[0, 330], [390, 480]], BELL],
+    ladders: [[440, 0], [60, 0], [100, 1], [400, 1], [300, 2], [80, 2], [120, 3], [420, 3], [80, 4], [300, 4], [240, 5]],
+    wrench: [240, 2], items: [[30, 1, 300, "watch"], [455, 3, 500, "key"], [450, 5, 800, "candle"]] },
+  { name: "Loose boards",
+    segs: [[[0, 480]], [[56, 480]], [[0, 300], [360, 480]], [[56, 424]], [[0, 180], [240, 480]], [[0, 424]], BELL],
+    ladders: [[140, 0], [420, 0], [200, 1], [440, 1], [100, 2], [390, 2], [120, 3], [320, 3], [60, 4], [400, 4], [240, 5]],
+    wrench: [240, 3], items: [[20, 2, 300, "watch"], [20, 4, 500, "key"], [462, 1, 800, "candle"]] }
+];
+const WALK = 96, CLIMB = 74, JUMP = 232, GRAV = 720, COG_R = 9, START_X = 240;
+
+// ---------- Sound (generated tones, no audio files) ----------
+let audio = null, muted = false;
+function beep(freq, dur, type, vol, when, slideTo) {
+  if (muted) return;
+  try {
+    if (!audio) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audio = new AC();
+    }
+    const t = audio.currentTime + (when || 0);
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || "square"; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(vol || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(audio.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) { /* sound is optional */ }
+}
+const sfx = {
+  jump()   { beep(300, 0.18, "square", 0.04, 0, 620); },
+  over()   { beep(880, 0.07, "triangle", 0.06); beep(1175, 0.1, "triangle", 0.06, 0.07); },
+  item()   { [660, 880, 990].forEach((f, i) => beep(f, 0.08, "triangle", 0.06, i * 0.06)); },
+  wrench() { [392, 523, 659, 784].forEach((f, i) => beep(f, 0.09, "square", 0.04, i * 0.06)); },
+  smash()  { beep(180, 0.16, "sawtooth", 0.07, 0, 60); beep(900, 0.05, "square", 0.04); },
+  dead()   { [440, 370, 311, 247, 185].forEach((f, i) => beep(f, 0.16, "sawtooth", 0.05, i * 0.11)); },
+  bell()   { for (let i = 0; i < 3; i++) { beep(587, 0.9, "sine", 0.09, i * 0.55); beep(1174, 0.7, "sine", 0.04, i * 0.55); } },
+  start()  { [294, 370, 440].forEach((f, i) => beep(f, 0.1, "triangle", 0.06, i * 0.09)); }
+};
+
+// ---------- State ----------
+let state = "title";          // title | playing | dying | clear | over | paused
+let score = 0, best = 0, lives = 3, stage = 1, bonus = 0, bonusTick = 0, clock = 0, stateTimer = 0;
+let L = STAGES[0], p = null, cogs = [], items = [], wrench = null, popups = [], bits = [], spawnTimer = 0;
+const keys = { left: false, right: false, up: false, down: false };
+let jumpQueued = false;
+try { best = parseInt(localStorage.getItem("belfryBest"), 10) || 0; } catch (e) {}
+
+function onSeg(x, f) {
+  for (const s of L.segs[f]) if (x >= s[0] && x <= s[1]) return true;
+  return false;
+}
+function resetPlayer() {
+  p = { x: START_X, y: FY[0], vx: 0, vy: 0, floor: 0, ladder: null, face: 1, peak: FY[0],
+        wrench: 0, walkT: 0, climbT: 0, jumping: false, jumpId: 0, takeoff: 0 };
+  cogs = []; spawnTimer = 1.6;
+}
+function loadStage() {
+  L = STAGES[(stage - 1) % STAGES.length];
+  items = L.items.map(i => ({ x: i[0], f: i[1], pts: i[2], kind: i[3] }));
+  wrench = { x: L.wrench[0], f: L.wrench[1] };
+  bonus = 5000; bonusTick = 0;
+  resetPlayer();
+}
+function newGame() { score = 0; lives = 3; stage = 1; popups = []; bits = []; loadStage(); state = "playing"; sfx.start(); }
+function popup(text, x, y) { popups.push({ text, x, y, t: 0 }); }
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, v = 40 + Math.random() * 120;
+    bits.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60, t: 0, life: 0.4 + Math.random() * 0.4, color });
+  }
+}
+function die() {
+  if (state !== "playing") return;
+  lives--; state = "dying"; stateTimer = 1.7; sfx.dead();
+}
+function saveBest() { if (score > best) { best = score; try { localStorage.setItem("belfryBest", String(best)); } catch (e) {} } }
+
+// ---------- Update ----------
+function cogSpeed() { return Math.min(150, 84 + stage * 9); }
+function spawnCog() {
+  cogs.push({ x: 52, y: FY[5] - COG_R, dir: 1, floor: 5, state: "roll", vy: 0, rot: 0, L: null, jumped: -1, pdx: 0,
+              hot: stage >= 2 && Math.random() < Math.min(0.4, 0.1 + stage * 0.05) });
+}
+function updateCogs(dt) {
+  const speed = cogSpeed(), pLadder = Math.min(0.45, 0.2 + stage * 0.04);
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) { spawnCog(); spawnTimer = Math.max(1.3, 3.3 - stage * 0.3) * (0.75 + Math.random() * 0.5); }
+  for (const c of cogs) {
+    if (c.state === "roll") {
+      const prevX = c.x;
+      c.x += c.dir * speed * dt; c.rot += c.dir * speed * dt / COG_R;
+      for (const ld of L.ladders) {
+        if (ld[1] === c.floor - 1 && (prevX - ld[0]) * (c.x - ld[0]) <= 0 && Math.random() < (c.hot ? 0.8 : pLadder)) {
+          c.state = "ladder"; c.L = ld; c.x = ld[0]; break;
+        }
+      }
+      if (c.state === "roll") {
+        if (c.floor === 0 && (c.x < -14 || c.x > W + 14)) c.gone = true;
+        else if (c.floor > 0 && (c.x < COG_R || c.x > W - COG_R)) { c.dir = -c.dir; c.x = Math.max(COG_R, Math.min(W - COG_R, c.x)); }
+        else if (!onSeg(c.x, c.floor)) { c.state = "fall"; c.vy = 0; }
+      }
+    } else if (c.state === "fall") {
+      const prevY = c.y;
+      c.vy += GRAV * dt; c.y += c.vy * dt; c.x += c.dir * 20 * dt; c.rot += c.dir * 6 * dt;
+      for (let f = 0; f < 6; f++) {
+        if (prevY + COG_R <= FY[f] && c.y + COG_R >= FY[f] && onSeg(c.x, f)) {
+          c.y = FY[f] - COG_R; c.floor = f; c.state = "roll"; c.dir = c.x < W / 2 ? 1 : -1; break;
+        }
+      }
+      if (c.y > H + 30) c.gone = true;
+    } else { // rattling down a ladder
+      c.y += 78 * dt; c.rot += 5 * dt;
+      const target = FY[c.L[1]] - COG_R;
+      if (c.y >= target) {
+        c.y = target; c.floor = c.L[1]; c.state = "roll";
+        c.dir = (c.hot || Math.random() < 0.5) ? (p.x >= c.x ? 1 : -1) : (c.x < W / 2 ? 1 : -1);
+      }
+    }
+  }
+  cogs = cogs.filter(c => !c.gone);
+}
+function updatePlayer(dt) {
+  const dir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  if (p.wrench > 0) p.wrench -= dt;
+  if (p.ladder) {
+    const top = FY[p.ladder[1] + 1], bot = FY[p.ladder[1]];
+    const dy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+    p.y += dy * CLIMB * dt; p.climbT += Math.abs(dy) * dt;
+    if (p.y <= top) { p.y = top; p.floor = p.ladder[1] + 1; p.ladder = null; }
+    else if (p.y >= bot) { p.y = bot; p.floor = p.ladder[1]; p.ladder = null; }
+    jumpQueued = false;
+  } else if (p.floor >= 0) {
+    p.vx = dir * WALK;
+    if (dir) { p.face = dir; p.walkT += dt; }
+    p.x = Math.max(10, Math.min(W - 10, p.x + p.vx * dt));
+    if (p.wrench <= 0 && (keys.up || keys.down)) {       // no climbing while swinging the wrench
+      const want = keys.up ? p.floor : p.floor - 1;
+      for (const ld of L.ladders) {
+        if (ld[1] === want && Math.abs(p.x - ld[0]) < 10) {
+          p.ladder = ld; p.x = ld[0]; p.y += keys.up ? -1 : 1; p.floor = -1; p.vx = 0; break;
+        }
+      }
+    }
+    if (!p.ladder) {
+      if (jumpQueued) {
+        p.vy = -JUMP; p.takeoff = p.floor; p.floor = -1; p.peak = p.y; p.jumping = true; p.jumpId++; sfx.jump();
+      } else if (!onSeg(p.x, p.floor)) {
+        p.takeoff = p.floor; p.floor = -1; p.vy = 0; p.peak = p.y; p.jumping = false; p.vx *= 0.4;
+      }
+    }
+    jumpQueued = false;
+  } else {
+    // in the air: sideways speed is fixed at take-off
+    const prevY = p.y;
+    p.vy += GRAV * dt; p.y += p.vy * dt;
+    p.x = Math.max(10, Math.min(W - 10, p.x + p.vx * dt));
+    p.peak = Math.min(p.peak, p.y);
+    if (p.vy > 0) {
+      for (let f = 0; f < FY.length; f++) {
+        if (prevY <= FY[f] && p.y >= FY[f] && onSeg(p.x, f)) {
+          p.y = FY[f]; p.floor = f; p.vy = 0; p.jumping = false;
+          if (FY[f] - p.peak > 70) die();                 // a full storey is too far to fall
+          break;
+        }
+      }
+    }
+    if (p.y > H + 40) die();
+    jumpQueued = false;
+  }
+}
+function update(dt) {
+  clock += dt;
+  for (const q of popups) q.t += dt;
+  popups = popups.filter(q => q.t < 0.9);
+  for (const b of bits) { b.t += dt; b.x += b.vx * dt; b.y += b.vy * dt; b.vy += 500 * dt; }
+  bits = bits.filter(b => b.t < b.life);
+
+  if (state === "dying" || state === "clear") {
+    stateTimer -= dt;
+    if (stateTimer <= 0) {
+      if (state === "clear") { stage++; loadStage(); state = "playing"; sfx.start(); }
+      else if (lives <= 0) { state = "over"; saveBest(); }
+      else { resetPlayer(); state = "playing"; }
+    }
+    return;
+  }
+  if (state !== "playing") return;
+
+  bonusTick += dt;
+  if (bonusTick >= 1.5) { bonusTick = 0; bonus = Math.max(0, bonus - 100); }
+
+  updatePlayer(dt);
+  if (state !== "playing") return;
+  updateCogs(dt);
+
+  // pick-ups
+  if (wrench && Math.abs(p.x - wrench.x) < 13 && Math.abs(p.y - FY[wrench.f]) < 30) {
+    wrench = null; p.wrench = 8; sfx.wrench(); popup("WRENCH", p.x, p.y - 34);
+  }
+  for (const it of items) {
+    if (!it.got && Math.abs(p.x - it.x) < 13 && Math.abs(p.y - FY[it.f]) < 26) {
+      it.got = true; score += it.pts; popup("+" + it.pts, it.x, FY[it.f] - 28); sfx.item();
+    }
+  }
+  items = items.filter(it => !it.got);
+
+  // cogs against the bell-ringer
+  for (const c of cogs) {
+    const dx = c.x - p.x;
+    const inBand = c.y > p.y - 24 && c.y < p.y + 4;
+    if (p.wrench > 0 && inBand && Math.abs(dx) < 24) {
+      c.gone = true; score += 300; popup("+300", c.x, c.y - 10); burst(c.x, c.y, c.hot ? "#ff7a59" : "#f2c14e", 12); sfx.smash();
+      continue;
+    }
+    if (inBand && Math.abs(dx) < COG_R + 5) { die(); return; }
+    // a clean jump over a rolling cog
+    if (p.jumping && c.state === "roll" && c.floor === p.takeoff && c.jumped !== p.jumpId &&
+        c.pdx * dx < 0 && p.y < c.y - COG_R) {
+      c.jumped = p.jumpId; score += 100; popup("+100", p.x, p.y - 30); sfx.over();
+    }
+    c.pdx = dx;
+  }
+  cogs = cogs.filter(c => !c.gone);
+
+  if (p.floor === 6) {
+    score += bonus; popup("BONUS +" + bonus, W / 2, 130);
+    state = "clear"; stateTimer = 2.4; sfx.bell(); cogs = [];
+  }
+}
+
+// ---------- Drawing ----------
+function rr(x, y, w, h, rad) {
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad); ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad); ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+function drawTower() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#1b1840"); g.addColorStop(1, "#2a2350");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stonework
+  ctx.fillStyle = "rgba(255,255,255,.035)";
+  for (let r = 0; r < 20; r++) for (let c = 0; c < 9; c++) {
+    ctx.fillRect(c * 60 + (r % 2 ? 30 : 0) - 28, 40 + r * 32, 56, 28);
+  }
+  // arched window with a moon
+  ctx.fillStyle = "#0d0b24"; ctx.beginPath(); ctx.moveTo(404, 150); ctx.lineTo(404, 86); ctx.arc(430, 86, 26, Math.PI, 0); ctx.lineTo(456, 150); ctx.fill();
+  ctx.fillStyle = "#f6f0c8"; ctx.beginPath(); ctx.arc(436, 92, 11, 0, 7); ctx.fill();
+  ctx.fillStyle = "#0d0b24"; ctx.beginPath(); ctx.arc(441, 89, 10, 0, 7); ctx.fill();
+}
+function drawLevel() {
+  // ladders
+  for (const ld of L.ladders) {
+    const x = ld[0], y0 = FY[ld[1] + 1], y1 = FY[ld[1]];
+    ctx.strokeStyle = "#c9a36a"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(x - 7, y0); ctx.lineTo(x - 7, y1); ctx.moveTo(x + 7, y0); ctx.lineTo(x + 7, y1); ctx.stroke();
+    ctx.lineWidth = 2;
+    for (let y = y0 + 8; y < y1; y += 11) { ctx.beginPath(); ctx.moveTo(x - 7, y); ctx.lineTo(x + 7, y); ctx.stroke(); }
+  }
+  // beams
+  for (let f = 0; f < FY.length; f++) for (const s of L.segs[f]) {
+    const y = FY[f], w = s[1] - s[0];
+    ctx.fillStyle = "#4a2f22"; ctx.fillRect(s[0], y + 4, w, 8);
+    ctx.fillStyle = "#8a5a3b"; ctx.fillRect(s[0], y, w, 7);
+    ctx.fillStyle = "#b07a50"; ctx.fillRect(s[0], y, w, 2);
+    ctx.fillStyle = "#3a241a";
+    for (let x = s[0] + 10; x < s[1] - 4; x += 28) ctx.fillRect(x, y + 3, 2, 2);
+  }
+  // the clockwork that sheds the cogs
+  ctx.save(); ctx.translate(28, FY[5] - 30);
+  gear(0, 0, 22, 10, clock * 1.2, "#7d6a3a", "#a58c4a");
+  gear(26, -22, 13, 8, -clock * 2, "#6b5a30", "#8f7a40");
+  ctx.restore();
+  // bell and rope
+  const swing = state === "clear" ? Math.sin(clock * 9) * 0.45 : 0;
+  ctx.strokeStyle = "#c9a36a"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(262, 40); ctx.lineTo(262 + swing * 10, FY[6] - 14); ctx.stroke();
+  ctx.fillStyle = "#4a2f22"; ctx.fillRect(196, 38, 88, 5);
+  ctx.save(); ctx.translate(220, 43); ctx.rotate(swing);
+  ctx.fillStyle = "#c98f2b"; ctx.beginPath(); ctx.moveTo(-5, 0); ctx.lineTo(5, 0); ctx.quadraticCurveTo(8, 16, 14, 22); ctx.lineTo(-14, 22); ctx.quadraticCurveTo(-8, 16, -5, 0); ctx.fill();
+  ctx.fillStyle = "#f2c14e"; ctx.fillRect(-4, 3, 3, 12);
+  ctx.fillStyle = "#7a5516"; ctx.beginPath(); ctx.arc(0, 25, 3.5, 0, 7); ctx.fill();
+  ctx.restore();
+  // lost property
+  for (const it of items) drawItem(it.x, FY[it.f] - 10, it.kind);
+  if (wrench) { ctx.save(); ctx.translate(wrench.x, FY[wrench.f] - 22 + Math.sin(clock * 4) * 2); ctx.rotate(-0.6); drawWrench(); ctx.restore(); }
+}
+function gear(x, y, r, teeth, rot, dark, light) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.fillStyle = dark;
+  for (let i = 0; i < teeth; i++) { ctx.rotate(6.283 / teeth); ctx.fillRect(-r * 0.16, -r - r * 0.22, r * 0.32, r * 0.4); }
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.fill();
+  ctx.fillStyle = light; ctx.beginPath(); ctx.arc(0, 0, r * 0.72, 0, 7); ctx.fill();
+  ctx.fillStyle = dark; ctx.beginPath(); ctx.arc(0, 0, r * 0.25, 0, 7); ctx.fill();
+  ctx.fillRect(-r * 0.7, -r * 0.08, r * 1.4, r * 0.16);
+  ctx.restore();
+}
+function drawWrench() {
+  ctx.fillStyle = "#c8d0dc"; ctx.fillRect(-2, -9, 4, 18);
+  ctx.beginPath(); ctx.arc(0, -11, 5.5, 0, 7); ctx.fill();
+  ctx.fillStyle = "#2a2350"; ctx.fillRect(-2, -17, 4, 6);
+}
+function drawItem(x, y, kind) {
+  if (kind === "watch") {
+    ctx.fillStyle = "#f2c14e"; ctx.beginPath(); ctx.arc(x, y, 7, 0, 7); ctx.fill(); ctx.fillRect(x - 1.5, y - 11, 3, 4);
+    ctx.fillStyle = "#fff8e1"; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#333"; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(x, y - 3.5); ctx.lineTo(x, y); ctx.lineTo(x + 2.5, y + 1); ctx.stroke();
+  } else if (kind === "key") {
+    ctx.strokeStyle = "#d6dbe6"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(x - 4, y - 2, 4, 0, 7); ctx.moveTo(x, y - 2); ctx.lineTo(x + 9, y - 2); ctx.moveTo(x + 6, y - 2); ctx.lineTo(x + 6, y + 3); ctx.moveTo(x + 9, y - 2); ctx.lineTo(x + 9, y + 2); ctx.stroke();
+  } else {
+    ctx.fillStyle = "#f4efe2"; ctx.fillRect(x - 3, y - 4, 6, 14);
+    ctx.fillStyle = "#ffb347"; ctx.beginPath(); ctx.ellipse(x, y - 9 + Math.sin(clock * 12) * 0.6, 3, 5.5, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = "#fff3b0"; ctx.beginPath(); ctx.ellipse(x, y - 8, 1.4, 3, 0, 0, 7); ctx.fill();
+  }
+}
+function drawCog(c) {
+  gear(c.x, c.y, COG_R - 1.5, 8, c.rot, c.hot ? "#b5391f" : "#a8791f", c.hot ? "#ff7a59" : "#f2c14e");
+}
+function drawRinger() {
+  if (state === "dying") {
+    if (Math.floor(stateTimer * 10) % 2) return;
+    ctx.save(); ctx.translate(p.x, p.y - 11); ctx.rotate((1.7 - stateTimer) * 7); ctx.translate(-p.x, -(p.y - 11));
+  } else ctx.save();
+  const x = p.x, y = p.y, climbing = !!p.ladder;
+  const step = climbing ? Math.sin(p.climbT * 14) : (p.floor >= 0 && p.vx ? Math.sin(p.walkT * 18) : 0);
+  // legs
+  ctx.fillStyle = "#3b2f5a";
+  if (p.floor < 0 && !climbing) { ctx.fillRect(x - 6, y - 6, 4, 5); ctx.fillRect(x + 2, y - 6, 4, 5); }
+  else { ctx.fillRect(x - 5, y - 6 + Math.max(0, step) * 2, 4, 6 - Math.max(0, step) * 2); ctx.fillRect(x + 1, y - 6 + Math.max(0, -step) * 2, 4, 6 - Math.max(0, -step) * 2); }
+  // tunic
+  ctx.fillStyle = "#2fa37a"; rr(x - 6.5, y - 17, 13, 12, 3); ctx.fill();
+  ctx.fillStyle = "#1e7a59"; ctx.fillRect(x - 6.5, y - 9, 13, 2);
+  // arms
+  ctx.fillStyle = "#f1d3b0";
+  if (climbing) { ctx.fillRect(x - 9, y - 20 + step * 2, 3, 6); ctx.fillRect(x + 6, y - 20 - step * 2, 3, 6); }
+  else if (p.wrench <= 0) ctx.fillRect(x + p.face * 5 - 1.5, y - 14 + step, 3, 5);
+  // head and cap
+  ctx.fillStyle = "#f1d3b0"; ctx.beginPath(); ctx.arc(x, y - 21, 5, 0, 7); ctx.fill();
+  ctx.fillStyle = "#e0533d";
+  ctx.beginPath(); ctx.moveTo(x - 6, y - 23); ctx.lineTo(x + 6, y - 23); ctx.lineTo(x - p.face * 3, y - 32); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(x - p.face * 3, y - 32, 1.8, 0, 7); ctx.fill();
+  if (!climbing) { ctx.fillStyle = "#222"; ctx.fillRect(x + p.face * 2 - 0.8, y - 22, 1.6, 2); }
+  // wrench swing
+  if (p.wrench > 0 && (p.wrench > 2 || Math.floor(clock * 10) % 2)) {
+    ctx.save(); ctx.translate(x + p.face * 7, y - 13); ctx.rotate(p.face * (0.9 + Math.sin(clock * 16) * 0.9)); ctx.translate(0, -9);
+    drawWrench(); ctx.restore();
+  }
+  ctx.restore();
+}
+function text(s, x, y, size, color, align) {
+  ctx.font = "bold " + size + "px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textAlign = align || "center"; ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function panel(lines) {
+  const w = 390, h = 60 + lines.length * 26, x = (W - w) / 2, y = (H - h) / 2;
+  ctx.fillStyle = "rgba(20,18,43,.94)"; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = "#f2c14e"; ctx.lineWidth = 2; ctx.stroke();
+  lines.forEach((l, i) => text(l[0], W / 2, y + 46 + i * 26, l[1] || 14, l[2] || "#e9e4ff"));
+}
+function draw() {
+  drawTower(); drawLevel();
+  for (const c of cogs) drawCog(c);
+  if (p) drawRinger();
+  for (const b of bits) { ctx.globalAlpha = 1 - b.t / b.life; ctx.fillStyle = b.color; ctx.fillRect(b.x - 2, b.y - 2, 4, 4); }
+  ctx.globalAlpha = 1;
+  for (const q of popups) { ctx.globalAlpha = 1 - q.t / 0.9; text(q.text, q.x, q.y - q.t * 28, 13, "#fff3b0"); }
+  ctx.globalAlpha = 1;
+  // HUD
+  ctx.fillStyle = "rgba(13,11,36,.85)"; ctx.fillRect(0, 0, W, 34);
+  text("SCORE " + score, 10, 23, 14, "#e9e4ff", "left");
+  text("BONUS " + bonus, 178, 23, 14, bonus <= 1000 ? "#ff7a59" : "#f2c14e");
+  text("STAGE " + stage, 290, 23, 14, "#9fd8c4");
+  text("BEST " + Math.max(best, score), W - 60, 23, 14, "#e9e4ff", "right");
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < lives ? "#e0533d" : "rgba(255,255,255,.15)";
+    ctx.beginPath(); ctx.moveTo(W - 52 + i * 17, 25); ctx.lineTo(W - 40 + i * 17, 25); ctx.lineTo(W - 46 + i * 17, 10); ctx.fill();
+  }
+  if (p && p.wrench > 0 && state === "playing") { ctx.fillStyle = "#c8d0dc"; ctx.fillRect(0, 34, W * p.wrench / 8, 3); }
+
+  if (state === "title") panel([
+    ["BELFRY", 28, "#f2c14e"],
+    ["The clockwork is shedding cogs.", 13],
+    ["Climb the tower and ring the bell.", 13],
+    ["Jump a cog for 100. Smash one with", 13],
+    ["the wrench for 300. Do not fall a storey.", 13],
+    ["", 8],
+    ["Press ENTER or tap to start", 15, "#fff3b0"]
+  ]);
+  if (state === "paused") panel([["PAUSED", 24, "#f2c14e"], ["Press P to carry on", 14]]);
+  if (state === "over") panel([
+    ["THE BELL STAYS SILENT", 22, "#ff7a59"],
+    ["Score " + score + "   Best " + best, 15],
+    ["", 8],
+    ["Press ENTER or tap to play again", 14, "#fff3b0"]
+  ]);
+}
+
+// ---------- Input ----------
+const KEYMAP = {
+  ArrowLeft: "left", a: "left", A: "left", ArrowRight: "right", d: "right", D: "right",
+  ArrowUp: "up", w: "up", W: "up", ArrowDown: "down", s: "down", S: "down"
+};
+function startPressed() { if (state === "title" || state === "over") { newGame(); return true; } return false; }
+window.addEventListener("keydown", e => {
+  if (KEYMAP[e.key]) { keys[KEYMAP[e.key]] = true; e.preventDefault(); return; }
+  if (e.key === " ") { if (!startPressed() && !e.repeat) jumpQueued = true; e.preventDefault(); }
+  else if (e.key === "Enter") startPressed();
+  else if (e.key === "p" || e.key === "P") {
+    if (state === "playing") state = "paused"; else if (state === "paused") state = "playing";
+  } else if (e.key === "m" || e.key === "M") muted = !muted;
+});
+window.addEventListener("keyup", e => { if (KEYMAP[e.key]) keys[KEYMAP[e.key]] = false; });
+canvas.addEventListener("pointerdown", () => { startPressed(); });
+for (const b of document.querySelectorAll(".pad button")) {
+  const k = b.getAttribute("data-k");
+  b.addEventListener("pointerdown", e => { e.preventDefault(); if (k === "jump") { if (!startPressed()) jumpQueued = true; } else keys[k] = true; });
+  const up = () => { if (k !== "jump") keys[k] = false; };
+  b.addEventListener("pointerup", up); b.addEventListener("pointerleave", up); b.addEventListener("pointercancel", up);
+}
+window.addEventListener("blur", () => {
+  for (const k in keys) keys[k] = false;
+  if (state === "playing") state = "paused";
+});
+
+// ---------- Main loop ----------
+loadStage();
+let last = 0;
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000 || 0); last = now;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

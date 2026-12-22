@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocket Arcade</title>
+<style>
+  body {
+    margin: 0; min-height: 100vh; background: #17151c; color: #f3efe6;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px; padding: 24px; box-sizing: border-box;
+  }
+  h1 { font-size: 34px; margin: 0; letter-spacing: 3px; }
+  p.sub { margin: 0; opacity: .7; }
+  .games { display: flex; flex-wrap: wrap; gap: 22px; justify-content: center; }
+  a.card {
+    width: 270px; padding: 24px; border-radius: 14px; text-decoration: none; color: inherit;
+    border: 2px solid transparent; transition: transform .15s, border-color .15s;
+  }
+  a.card:hover, a.card:focus { transform: translateY(-4px); border-color: #fff; outline: none; }
+  a.crumb { background: #efe6d2; color: #2a2622; }
+  a.reef { background: linear-gradient(#0b6577, #021a26); }
+  a.belfry { background: linear-gradient(#2a2350, #14122b); border-color: #3d3670; }
+  .card h2 { margin: 0 0 8px; font-size: 22px; }
+  .card p { margin: 0 0 14px; font-size: 14px; line-height: 1.5; }
+  .card span { font-size: 13px; font-weight: bold; }
+  footer { font-size: 12px; opacity: .55; }
+</style>
+</head>
+<body>
+  <h1>POCKET ARCADE</h1>
+  <p class="sub">3 original games in the old arcade style. No install, no build step.</p>
+  <div class="games">
+    <a class="card crumb" href="crumb-patrol/">
+      <h2>Crumb Patrol</h2>
+      <p>Maze chase. A cleaning robot, a floor full of crumbs and cats who think you are a chair.</p>
+      <span>PLAY &gt;</span>
+    </a>
+    <a class="card reef" href="reef-guard/">
+      <h2>Reef Guard</h2>
+      <p>Formation shooter. A small submersible against a shoal that holds the line, then dives.</p>
+      <span>PLAY &gt;</span>
+    </a>
+    <a class="card belfry" href="belfry/">
+      <h2>Belfry</h2>
+      <p>Ladder climber. The clockwork is shedding cogs and somebody has to ring the bell.</p>
+      <span>PLAY &gt;</span>
+    </a>
+  </div>
+  <footer>Plain HTML5 canvas and JavaScript. MIT licence.</footer>
+</body>
+</html>
